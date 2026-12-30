@@ -1,0 +1,50 @@
+![Rusty Tray](docs/images/banner.svg)
+
+# Tray
+
+[Download the latest Windows release](https://github.com/rusty-win-tools/Tray/releases/latest)
+
+Tray is a searchable menu for utilities you choose. It adds **one icon of its own** to the Windows notification area. It does not read other apps’ tray icons, change Explorer, or hide, move or disable OS icons.
+
+## Set up a context
+
+1. Extract the ZIP, run `Tray.exe` and select **Work**, **Gaming** or **Presentation**.
+2. Choose **Add .exe…**, drop one local executable into the window, or use **Find tools → Scan now**. Check the full path, choose a unique name and tick one or more contexts before saving.
+3. Switch contexts to change the quick-access list and Tray’s right-click menu. Switching does not launch or close anything. **All saved** searches across contexts without changing the menu.
+4. Select **Show** to bring forward a matching window. If none is accessible, Tray offers to start the executable, showing the full path for confirmation. **Launch…** explicitly offers to start another instance. Check the file before accepting; a familiar name does not establish trust.
+5. Select a row or **Edit** to change its name, repair a moved path, change memberships or remove the entry. Removing an entry never deletes a program.
+
+**Hide to tray** leaves Tray running. Click its icon to search, or right-click to choose a context, show one of its utilities or exit. Windows may put the icon under the notification-area overflow arrow. Closing the window also exits. Tray attempts to restore its icon when the taskbar is recreated; if registration fails, use **Retry icon**.
+
+| Shortcut in Tray | Action |
+| --- | --- |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | Work / Gaming / Presentation |
+| Ctrl+F, Esc | Focus search; clear a focused search |
+| Enter in saved search | Show the first result |
+| Ctrl+N | Choose an executable |
+| F5 in Find tools | Refresh the scan |
+| Ctrl+H / Ctrl+B | Hide to tray / toggle the sidebar |
+
+## What Windows exposes
+
+Discovery is on demand. It uses `EnumWindows` and process image paths for visible applications, a Tool Help process-name snapshot for familiar background utilities, and a small set of common installation paths. **Window**, **Process** and **Installed** describe evidence at scan time, not a guarantee that an app has a tray icon. Suggestions such as PowerToys for Work, Steam for Gaming and Magnifier for Presentation come from executable names. No scan results are saved unless you add an entry.
+
+Show matches the saved path, not just the executable name. It asks Windows to restore/focus an accessible, visible top-level window on the current desktop. Protected apps, apps hosted by another process and hidden tray-only windows may not match. Windows may refuse a focus change. In that case use the app’s own icon or taskbar button. Starting an already-running app may open another instance; Tray cannot force an app to show its private UI.
+
+Tray accepts ordinary drive-letter `.exe` paths on fixed or removable drives, not shortcuts, scripts, URLs, command lines or UNC paths. It starts the chosen file directly, with no arguments or elevation request. Packaged or elevated apps may need to be opened through Windows instead. Tray does not verify signatures or follow updates to moved executables.
+
+## Privacy and recovery
+
+Names, paths, memberships and active context are stored in `%LOCALAPPDATA%\Tray\tools.json`. The same directory holds appearance and session-lock files. This is local, unencrypted data. Tray does not collect window titles, inspect other programs’ memory, transmit data, install a service, register startup tasks or add global shortcuts. Programs you choose to launch operate independently. If the library cannot be read, fix it or move it aside before retrying; Tray will not silently replace it.
+
+## Build and test
+
+Windows 10/11, stable Rust (MSVC), Visual C++ build tools and the Windows SDK resource compiler are required to build. The native UI uses the vendored `pulse_ui`/eframe, with `windows-sys`, `rfd` and Serde. No separate runtime service is needed.
+
+```powershell
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+.\release.ps1
+```
+
+The release script targets native x64 or ARM64 by default. The tests use synthetic paths and discovery records; they do not enumerate a live desktop or launch utilities.
