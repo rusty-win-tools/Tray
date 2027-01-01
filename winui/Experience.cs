@@ -10,47 +10,142 @@ namespace RustyPreview;
 public sealed partial class MainWindow
 {
     private readonly string[] desks = ["Work", "Gaming", "Presentation"];
-    private readonly Grid deskButtons = new() { ColumnSpacing = 8 };
+    private readonly Dictionary<string, (Button Button, TextBlock Count)> deskButtons = [];
     private readonly TextBox savedSearch = new() { PlaceholderText = "Find a utility by name, path or context", MaxLength = 512 };
     private readonly TextBox discoverSearch = new() { PlaceholderText = "Filter this scan", MaxLength = 512 };
     private readonly CheckBox allSaved = new() { Content = "All saved" };
     private readonly ListView saved = new();
     private readonly ListView discovered = new();
+    private readonly Border quickBody = new(), scanBody = new();
+    private Grid? quickSplit;
     private readonly StackPanel inspector = new() { Spacing = 12 };
-    private readonly TextBlock savedStatus = Caption("Opening local utility library…");
-    private readonly TextBlock scanStatus = Caption("No scan yet");
-    private readonly TextBlock iconStatus = Caption("");
+    private readonly ScrollViewer toolDetails = new();
+    private readonly TextBlock savedStatus = Hint("Opening local utility library…");
+    private readonly TextBlock scanStatus = Hint("No scan yet");
+    private readonly TextBlock iconStatus = Hint("");
+    private readonly TextBlock menuStatus = Hint("");
+    private readonly ProgressRing scanProgress = new() { Width = 18, Height = 18, IsActive = false, Visibility = Visibility.Collapsed };
     private readonly DispatcherTimer findTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private NotificationIcon? notification;
-    private Button? hideButton;
+    private Button? hideButton, forgetButton, iconButton;
     private uint enginePid;
     private int listTicket, scanTicket, trayActions;
     private bool updatingTools, openingTool;
 
     private static string Value(JsonElement data, string field) => data.GetProperty(field).ToString();
-    private static string Membership(JsonElement tool) => string.Join("  ·  ",
-        tool.GetProperty("desks").EnumerateArray().Select((value, index) => value.GetBoolean() ? index switch
-        {
-            0 => "Work", 1 => "Gaming", _ => "Presentation"
-        } : null).Where(value => value != null));
+    private IEnumerable<string> Contexts(JsonElement tool) =>
+        desks.Where((_, index) => tool.GetProperty("desks")[index].GetBoolean());
+
+    private string Membership(JsonElement tool) => string.Join("  ·  ", Contexts(tool));
 
     private static TextBlock Note(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
-    private static StackPanel ToolBar(params FrameworkElement[] items)
+    private static TextBlock Hint(string text)
     {
-        var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        foreach (var item in items) panel.Children.Add(item);
-        return panel;
+        var hint = Caption(text);
+        hint.TextWrapping = TextWrapping.Wrap;
+        return hint;
     }
 
-    private static Grid TrayPage(FrameworkElement top, FrameworkElement body)
+    private static ScrollViewer TrayPage(FrameworkElement top, FrameworkElement body, Action<double, double> fit)
     {
-        var grid = new Grid { RowSpacing = 14 };
-        grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        grid.RowDefinitions.Add(new());
-        grid.Children.Add(top);
-        Grid.SetRow(body, 1);
-        grid.Children.Add(body);
-        return grid;
+        var page = new ScrollViewer { Content = new StackPanel { Spacing = 12, Children = { top, body } } };
+        void Resize() => fit(page.ActualWidth, Math.Max(220, page.ActualHeight - top.ActualHeight - 12));
+        page.SizeChanged += (_, _) => Resize();
+        top.SizeChanged += (_, _) => Resize();
+        Resize();
+        return page;
+    }
+
+    private ScrollViewer QuickAccess()
+    {
+        for (int i = 0; i < desks.Length; i++)
+        {
+            string name = desks[i];
+            var button = ActionButton(name, () => SwitchAsync(name));
+            var title = RustyUi.Cell(name);
+            title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+            var count = RustyUi.Cell("", numeric: true);
+            count.FontSize = 18;
+            var shortcut = RustyUi.Cell($"Ctrl+{i + 1}");
+            shortcut.FontSize = 12;
+            button.Content = RustyUi.Cells((new StackPanel { Spacing = 2, Children = { title, shortcut } }, 3), (count, 1));
+            button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            button.Padding = new Thickness(14, 8, 14, 8);
+            ToolTipService.SetToolTip(button, $"Switch to {name} without opening apps (Ctrl+{i + 1})");
+            deskButtons.Add(name, (button, count));
+        }
+        ToolTipService.SetToolTip(allSaved, "Search across all contexts without changing the tray menu");
+        ToolTipService.SetToolTip(savedSearch, "Ctrl+F to search. Enter shows the first result.");
+        var top = new StackPanel
+        {
+            Spacing = 10, Children = {
+                RustyUi.Tiles(deskButtons.Values.Select(item => item.Button), 176, 3),
+                Row(new FontIcon { Glyph = "\uE721", FontSize = 16 }, savedSearch, allSaved),
+                savedStatus
+            }
+        };
+        var list = Card(saved);
+        list.Padding = new Thickness(5);
+        toolDetails.Content = inspector;
+        var detail = Card(toolDetails);
+        const double breakpoint = 670;
+        quickSplit = RustyUi.Pair(list, detail, breakpoint, 1.12);
+        quickBody.Child = quickSplit;
+        return TrayPage(top, quickBody, (width, height) =>
+        {
+            list.Height = width >= breakpoint ? height : Math.Clamp(height * .48, 165, 300);
+            detail.Height = width >= breakpoint ? height : double.NaN;
+        });
+    }
+
+    private ScrollViewer FindTools()
+    {
+        discovered.Header = ScanLine(null);
+        scanBody.Child = discovered;
+        var top = new StackPanel
+        {
+            Spacing = 10, Children = {
+                Hint("Scan once for visible app paths, familiar process names and common install locations. No window titles or other tray icons are read. Nothing is saved until you review a utility."),
+                discoverSearch, RustyUi.Toolbar(scanProgress, scanStatus)
+            }
+        };
+        return TrayPage(top, scanBody, (_, height) => discovered.Height = height);
+    }
+
+    private ScrollViewer TraySettings()
+    {
+        iconButton = ActionButton("Retry icon", HideOrRetryAsync);
+        var area = Card(new StackPanel
+        {
+            Spacing = 10, Children = {
+                Heading("Notification area"), iconStatus, menuStatus,
+                Note("Windows may place the icon in the overflow menu. Hiding this window keeps Tray running; closing it exits Tray."),
+                iconButton
+            }
+        });
+        var safety = Card(new StackPanel
+        {
+            Spacing = 10, Children = {
+                Heading("Privacy and launch safety"),
+                Note("Names, paths, context assignments and the active context are stored unencrypted in a separate local profile. Tray does not scan in the background or start automatically."),
+                Hint("Show matches the full executable path. Launch asks before starting a local .exe without arguments or an elevation request.")
+            }
+        });
+        static Grid Gesture(string gesture, string action) =>
+            RustyUi.Cells((RustyUi.Cell(gesture, muted: true), 1), (Note(action), 3));
+        var shortcuts = new StackPanel
+        {
+            Spacing = 10, Children = {
+                Heading("Using the icon"),
+                Gesture("Click", "Open Quick access and focus search."),
+                Gesture("Right-click", "Switch context, show a utility or exit Tray."),
+                Gesture("Ctrl+H", "Hide to the notification area from any page.")
+            }
+        };
+        return new ScrollViewer
+        {
+            Content = new StackPanel { Spacing = 12, Children = { RustyUi.Pair(area, safety, 660), Card(shortcuts) } }
+        };
     }
 
     private void BuildPages()
@@ -73,59 +168,22 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(discoverSearch, "Search scan results");
         AutomationProperties.SetName(saved, "Saved utilities");
         AutomationProperties.SetName(discovered, "Discovered utilities");
-        foreach (string _ in desks) deskButtons.ColumnDefinitions.Add(new());
-        var top = new StackPanel
-        {
-            Spacing = 10,
-            Children = {
-                deskButtons, Caption("Ctrl+1 / 2 / 3 switches contexts without opening apps. Drop one trusted .exe to review."),
-                Row(new FontIcon { Glyph = "\uE721", FontSize = 16 }, savedSearch, allSaved), savedStatus
-            }
-        };
-        var library = new Grid { ColumnSpacing = 14 };
-        library.ColumnDefinitions.Add(new());
-        library.ColumnDefinitions.Add(new());
-        library.Children.Add(saved);
-        var scroll = new ScrollViewer { Content = Card(inspector) };
-        Grid.SetColumn(scroll, 1);
-        library.Children.Add(scroll);
         hideButton = ActionButton("Hide to tray", HideOrRetryAsync);
-        AddPage("Quick access", "\uE74C", TrayPage(top, library), () => LoadSavedAsync(),
-            ToolBar(hideButton, ActionButton("Add .exe…", PickToolAsync, true)));
-
-        var discovery = new StackPanel
+        var add = ActionButton("Add .exe…", PickToolAsync, true);
+        ToolTipService.SetToolTip(add, "Choose a trusted executable (Ctrl+N) or drop one here");
+        AddPage("Quick access", "\uE74C", QuickAccess(), () => LoadSavedAsync(), RustyUi.Toolbar(hideButton, add));
+        forgetButton = ActionButton("Forget results", async () =>
         {
-            Spacing = 10,
-            Children = {
-                Card(Note("Scan now checks visible app paths, familiar process names and common install locations once. No window titles or other tray icons are read. Nothing is saved until you review and add a tool.")),
-                discoverSearch, scanStatus
-            }
-        };
-        AddPage("Find tools", "\uE721", TrayPage(discovery, discovered), () => CandidatesAsync(false), ToolBar(
-            ActionButton("Forget results", async () =>
-            {
-                await CallAsync(new { op = "forgetScan" });
-                discoverSearch.Text = "";
-                await CandidatesAsync(false);
-            }),
-            ActionButton("Scan now", RequestScanAsync, true)));
-
-        var settings = new StackPanel
-        {
-            Spacing = 14,
-            Children = {
-                Card(new StackPanel { Spacing = 10, Children = {
-                    Heading("Notification area"), iconStatus,
-                    Note("Click the Rusty Tray icon to search, or right-click it to switch contexts, show a utility or exit. Windows may place it in the overflow menu. Closing this window exits Tray."),
-                    ActionButton("Retry icon", () => { InstallIcon(); return Task.CompletedTask; })
-                }}),
-                Card(new StackPanel { Spacing = 10, Children = {
-                    Heading("Privacy and launch safety"),
-                    Note("Names, paths, contexts and the active context are stored unencrypted in a separate preview profile. No background scanning or automatic startup. Show matches full executable paths. Launch always asks before starting a local .exe with no arguments or elevation request.")
-                }})
-            }
-        };
-        AddPage("Tray icon", "\uE713", new ScrollViewer { Content = settings });
+            await CallAsync(new { op = "forgetScan" });
+            discoverSearch.Text = "";
+            findTimer.Stop();
+            await CandidatesAsync(false);
+        });
+        forgetButton.Visibility = Visibility.Collapsed;
+        var scan = ActionButton("Scan now", RequestScanAsync, true);
+        ToolTipService.SetToolTip(scan, "Review and run a one-time scan (F5)");
+        AddPage("Find tools", "\uE721", FindTools(), () => CandidatesAsync(false), RustyUi.Toolbar(forgetButton, scan));
+        AddPage("Tray icon", "\uE713", TraySettings());
 
         // These three keys are context switches in Tray, not page selectors.
         foreach (var key in Root.KeyboardAccelerators.Where(k => k.Modifiers == VirtualKeyModifiers.Control &&
@@ -199,8 +257,9 @@ public sealed partial class MainWindow
     private void InstallIcon()
     {
         bool available = notification?.Install() == true;
-        iconStatus.Text = available ? "Registered · right-click the icon for quick access." : "Windows could not register the icon. The window stays visible.";
+        iconStatus.Text = available ? "Registered with Windows" : "Windows could not register the icon. The window stays visible.";
         if (hideButton != null) hideButton.Content = available ? "Hide to tray" : "Retry icon";
+        if (iconButton != null) iconButton.Content = available ? "Hide to tray" : "Retry icon";
         if (!available) AppWindow.Show();
     }
 
@@ -253,19 +312,21 @@ public sealed partial class MainWindow
         if (ticket != listTicket) return;
         enginePid = data.GetProperty("pid").GetUInt32();
         string active = Value(data, "active");
+        int total = data.GetProperty("count").GetInt32();
         var menu = new List<NotificationIcon.Choice> { new("Search Tray…", "search"), new("", "-") };
-        deskButtons.Children.Clear();
         foreach (var desk in data.GetProperty("contexts").EnumerateArray())
         {
             string name = Value(desk, "name");
-            var button = ActionButton($"{name}    {Value(desk, "count")}", () => SwitchAsync(name), name == active);
-            button.HorizontalAlignment = HorizontalAlignment.Stretch;
-            button.Height = 44;
-            Grid.SetColumn(button, deskButtons.Children.Count);
-            deskButtons.Children.Add(button);
+            var (button, count) = deskButtons[name];
+            count.Text = $"{desk.GetProperty("count").GetInt32():N0}";
+            if (name == active) button.Style = StyleFor("AccentButtonStyle");
+            else button.ClearValue(FrameworkElement.StyleProperty);
+            AutomationProperties.SetName(button, $"{name}, {count.Text} saved");
+            AutomationProperties.SetItemStatus(button, name == active ? "Active context" : "");
             menu.Add(new(name, "switch", name, name == active));
         }
         var quick = data.GetProperty("menu");
+        menuStatus.Text = $"{active} menu  ·  {quick.GetArrayLength():N0} of {total:N0} saved utilities";
         if (quick.GetArrayLength() > 0) menu.Add(new("", "-"));
         foreach (var tool in quick.EnumerateArray()) menu.Add(new($"Show {Value(tool, "name")}…", "show", Value(tool, "path")));
         menu.Add(new("", "-"));
@@ -282,27 +343,55 @@ public sealed partial class MainWindow
                 string name = Value(tool, "name");
                 string path = Value(tool, "path");
                 if (string.Equals(path, prefer, StringComparison.OrdinalIgnoreCase)) index = saved.Items.Count;
-                var labels = new StackPanel { Spacing = 3, Margin = new Thickness(0, 9, 0, 9) };
-                labels.Children.Add(Label(name));
-                labels.Children.Add(Caption(Membership(tool)));
+                var title = RustyUi.Cell(name);
+                title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                var labels = new StackPanel { Spacing = 3, Children = { title, RustyUi.Cell(Membership(tool), muted: true) } };
+                var show = ActionButton("Show", () => ShowOrLaunchAsync(path, true));
+                AutomationProperties.SetName(show, $"Show {name}");
+                ToolTipService.SetToolTip(show, $"Show a window matching {path}");
                 var row = new ListViewItem
                 {
-                    Tag = tool, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                    Content = Row(new FontIcon { Glyph = "\uECAA", FontSize = 18 }, labels,
-                        ActionButton("Show", () => ShowOrLaunchAsync(path, true)))
+                    Tag = tool, Style = StyleFor("ResultItem"),
+                    Content = Row(new FontIcon { Glyph = "\uECAA", FontSize = 16 }, labels, show)
                 };
                 AutomationProperties.SetName(row, $"{name}, {Membership(tool)}");
+                ToolTipService.SetToolTip(row, path);
                 saved.Items.Add(row);
             }
             if (saved.Items.Count != 0)
             {
+                if (quickBody.Child != quickSplit) quickBody.Child = quickSplit;
                 saved.SelectedIndex = index;
                 saved.ScrollIntoView(saved.SelectedItem);
             }
-            savedStatus.Text = $"{saved.Items.Count} shown   ·   {Value(data, "count")} saved   ·   {active} menu";
+            else quickBody.Child = EmptySaved(total, active);
+            savedStatus.Text = $"{saved.Items.Count:N0} shown  ·  {total:N0} saved  ·  {active} tray menu";
         }
         finally { updatingTools = false; }
         ShowSelectedTool();
+    }
+
+    private StackPanel EmptySaved(int total, string active)
+    {
+        bool searching = !string.IsNullOrWhiteSpace(savedSearch.Text);
+        var empty = new StackPanel { Spacing = 10 };
+        empty.Children.Add(total == 0
+            ? RustyUi.Empty("\uECAA", "Save a utility", "Choose Add .exe or drop one trusted executable here. Review its full path and choose which contexts it belongs to.")
+            : searching
+                ? RustyUi.Empty("\uE721", "No matching utilities", "Try a different name, path or context, or show all saved utilities.")
+                : RustyUi.Empty("\uE74C", $"No utilities in {active}", $"Show all saved utilities and edit their contexts to include {active}."));
+        var commands = RustyUi.Toolbar();
+        if (total > 0) commands.Children.Add(ActionButton("Show all saved", async () =>
+        {
+            allSaved.IsChecked = true;
+            savedSearch.Text = "";
+            findTimer.Stop();
+            savedSearch.Focus(FocusState.Keyboard);
+            await LoadSavedAsync();
+        }));
+        commands.Children.Add(ActionButton("Find tools", () => { GoTo(1); return Task.CompletedTask; }));
+        empty.Children.Add(commands);
+        return empty;
     }
 
     private void ShowSelectedTool()
@@ -310,21 +399,25 @@ public sealed partial class MainWindow
         inspector.Children.Clear();
         if (SelectedTool is not JsonElement tool)
         {
-            inspector.Children.Add(Heading("No matching utilities"));
-            inspector.Children.Add(Note("Clear your search, switch to All saved or add a trusted executable. Find tools can suggest utilities on demand."));
-            inspector.Children.Add(ActionButton("Find tools", () => { GoTo(1); return Task.CompletedTask; }));
+            if (saved.Items.Count > 0)
+                inspector.Children.Add(RustyUi.Empty("\uECAA", "Choose a utility", "Select a saved utility to check its path or edit its contexts."));
             return;
         }
+        if (toolDetails.VerticalOffset > 0) toolDetails.ChangeView(null, 0, null, true);
         string path = Value(tool, "path");
         var title = Heading(Value(tool, "name"));
         title.TextWrapping = TextWrapping.Wrap;
+        title.IsTextSelectionEnabled = true;
         inspector.Children.Add(title);
-        inspector.Children.Add(Caption(Membership(tool)));
-        inspector.Children.Add(Note(path));
-        inspector.Children.Add(ToolBar(ActionButton("Show", () => ShowOrLaunchAsync(path, true), true),
+        inspector.Children.Add(RustyUi.Toolbar(Contexts(tool).Select(RustyUi.Badge).ToArray()));
+        inspector.Children.Add(RustyUi.Inset(new StackPanel
+        {
+            Spacing = 4, Children = { Caption("Executable"), Note(path) }
+        }));
+        inspector.Children.Add(RustyUi.Toolbar(ActionButton("Show", () => ShowOrLaunchAsync(path, true), true),
             ActionButton("Launch…", () => ShowOrLaunchAsync(path, false))));
-        inspector.Children.Add(Note("Show tries to bring an existing window forward. Launch can start another instance."));
-        inspector.Children.Add(ToolBar(ActionButton("Edit", () => EditToolAsync(tool, true)),
+        inspector.Children.Add(Hint("Show looks for an existing window. If it can’t find one, Tray asks before starting the app. Launch can start another instance."));
+        inspector.Children.Add(RustyUi.Toolbar(ActionButton("Edit utility…", () => EditToolAsync(tool, true)),
             ActionButton("Remove", async () =>
             {
                 if (!await ConfirmAsync("Remove utility?", $"Remove {Value(tool, "name")} from all contexts? The executable stays on disk.", "Remove")) return;
@@ -381,22 +474,26 @@ public sealed partial class MainWindow
         string original = Value(tool, "path");
         var name = new TextBox { Header = "Display name", Text = Value(tool, "name"), MaxLength = 112 };
         var path = Note(original);
-        var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var error = new InfoBar { Severity = InfoBarSeverity.Error, IsOpen = false, IsClosable = false };
         var assigned = tool.GetProperty("desks").EnumerateArray().Select(item => item.GetBoolean()).ToArray();
-        var options = desks.Select((desk, i) => new CheckBox { Content = desk, IsChecked = assigned[i] }).ToArray();
+        var options = desks.Select((desk, i) => new CheckBox { Content = desk, IsChecked = assigned[i], MinWidth = 0 }).ToArray();
+        var choose = ActionButton("Choose another .exe…", async () =>
+        {
+            if (await OpenFileAsync(".exe") is string replacement) path.Text = replacement;
+        });
         var fields = new StackPanel
         {
-            Spacing = 8, Children = {
-                name, Caption("Executable"), path, ActionButton("Choose another .exe…", async () =>
-                {
-                    if (await OpenFileAsync(".exe") is string replacement) path.Text = replacement;
-                }),
-                Heading("Contexts"), options[0], options[1], options[2], error
+            Spacing = 10, Children = {
+                name,
+                RustyUi.Inset(new StackPanel { Spacing = 8, Children = { Caption("Executable"), path, choose } }),
+                Heading("Contexts"), RustyUi.Toolbar(options),
+                Hint("Choose at least one context. Saving won’t start this utility."), error
             }
         };
         var dialog = new ContentDialog
         {
-            XamlRoot = Root.XamlRoot, Title = editing ? "Edit utility" : "Add utility", CloseButtonText = "Cancel", PrimaryButtonText = "Save",
+            XamlRoot = Root.XamlRoot, RequestedTheme = Root.RequestedTheme,
+            Title = editing ? "Edit utility" : "Add utility", CloseButtonText = "Cancel", PrimaryButtonText = "Save",
             Content = new ScrollViewer { MaxHeight = Math.Max(220, Root.ActualHeight - 230), Content = fields }
         };
         bool committed = false;
@@ -409,7 +506,13 @@ public sealed partial class MainWindow
                     desks = options.Select(option => option.IsChecked == true).ToArray() });
                 committed = true;
             }
-            catch (PreviewException ex) { args.Cancel = true; error.Text = ex.Message; }
+            catch (PreviewException ex)
+            {
+                args.Cancel = true;
+                error.Message = ex.Message;
+                error.IsOpen = true;
+                error.StartBringIntoView();
+            }
             finally { deferral.Complete(); }
         };
         hostDialog = true;
@@ -430,30 +533,106 @@ public sealed partial class MainWindow
             await CandidatesAsync(true);
     }
 
+    private FrameworkElement ScanLine(JsonElement? candidate)
+    {
+        static Grid Columns(FrameworkElement utility, FrameworkElement source, FrameworkElement contexts, FrameworkElement review)
+        {
+            var cells = RustyUi.Cells((utility, 3.1), (source, 1), (contexts, 1.7));
+            cells.ColumnDefinitions.Add(new() { Width = new GridLength(104) });
+            Grid.SetColumn(review, 3);
+            cells.Children.Add(review);
+            return cells;
+        }
+
+        if (candidate is not JsonElement result)
+        {
+            var header = RustyUi.Inset(Columns(RustyUi.Cell("Utility and path", muted: true), RustyUi.Cell("Source", muted: true),
+                RustyUi.Cell("Contexts", muted: true), new Grid()));
+            header.Padding = new Thickness(12, 8, 14, 8);
+            return header;
+        }
+        var tool = result.GetProperty("tool");
+        bool existing = result.GetProperty("saved").GetBoolean();
+        string name = Value(tool, "name"), path = Value(tool, "path"), evidence = Value(result, "source");
+        var title = RustyUi.Cell(name);
+        title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        var address = Hint(path);
+        address.IsTextSelectionEnabled = true;
+        var app = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center, Children = { title, address } };
+        var contexts = new StackPanel
+        {
+            Spacing = 3, VerticalAlignment = VerticalAlignment.Center,
+            Children = { Hint(existing ? "Saved" : "Suggested"), new TextBlock { Text = Membership(tool), TextWrapping = TextWrapping.Wrap } }
+        };
+        string action = existing ? "Edit saved" : "Review…";
+        var review = ActionButton(action, () => EditToolAsync(tool, existing));
+        review.HorizontalAlignment = HorizontalAlignment.Right;
+        AutomationProperties.SetName(review, $"{action} {name}");
+        var row = new ListViewItem
+        {
+            Style = StyleFor("ResultItem"), Content = Columns(app, RustyUi.Cell(evidence), contexts, review)
+        };
+        AutomationProperties.SetName(row, $"{name}, {path}, found via {evidence}, {(existing ? "saved" : "suggested")} for {Membership(tool)}");
+        return row;
+    }
+
+    private FrameworkElement EmptyScan(bool scanned)
+    {
+        if (!scanned) return RustyUi.Empty("\uE721", "Look for utilities",
+            "Choose Scan now or press F5 to review a one-time scan. Results stay in memory until forgotten or Tray closes.");
+        if (string.IsNullOrWhiteSpace(discoverSearch.Text)) return RustyUi.Empty("\uECAA", "No utilities found",
+            "Open Quick access to choose a trusted .exe directly, or run another scan later.");
+        return new StackPanel
+        {
+            Spacing = 10, Children = {
+                RustyUi.Empty("\uE721", "No matching utilities", "Try a different name, path or context in these scan results."),
+                ActionButton("Clear filter", () =>
+                {
+                    discoverSearch.Text = "";
+                    discoverSearch.Focus(FocusState.Keyboard);
+                    return Task.CompletedTask;
+                })
+            }
+        };
+    }
+
     private async Task CandidatesAsync(bool scan)
     {
         int ticket = ++scanTicket;
-        if (scan) scanStatus.Text = "Checking local utilities…";
-        var result = await TrayActionAsync(new { op = scan ? "scan" : "candidates", requested = scan, query = discoverSearch.Text });
+        if (scan)
+        {
+            scanStatus.Text = "Checking local utilities…";
+            scanProgress.Visibility = Visibility.Visible;
+            scanProgress.IsActive = true;
+        }
+        JsonElement result;
+        try
+        {
+            result = await TrayActionAsync(new { op = scan ? "scan" : "candidates", requested = scan, query = discoverSearch.Text });
+        }
+        catch
+        {
+            if (ticket == scanTicket) scanStatus.Text = "Couldn’t refresh scan results.";
+            throw;
+        }
+        finally
+        {
+            if (scan)
+            {
+                scanProgress.IsActive = false;
+                scanProgress.Visibility = Visibility.Collapsed;
+            }
+        }
         if (ticket != scanTicket) return;
         discovered.Items.Clear();
-        foreach (var resultRow in result.GetProperty("items").EnumerateArray())
-        {
-            var tool = resultRow.GetProperty("tool");
-            bool existing = resultRow.GetProperty("saved").GetBoolean();
-            var text = new StackPanel { Spacing = 4, Margin = new Thickness(0, 8, 0, 8) };
-            text.Children.Add(Label($"{Value(tool, "name")}   ·   {Value(resultRow, "source")}"));
-            text.Children.Add(Note(Value(tool, "path")));
-            text.Children.Add(Caption(Membership(tool)));
-            discovered.Items.Add(new ListViewItem
-            {
-                HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                Content = Row(new FontIcon { Glyph = "\uECAA" }, text, ActionButton(existing ? "Edit saved" : "Review…", () => EditToolAsync(tool, existing)))
-            });
-        }
-        scanStatus.Text = result.GetProperty("scanned").GetBoolean()
-            ? $"{discovered.Items.Count} matches · evidence at scan time, not necessarily a tray icon"
-            : "No scan yet. Choose Scan now to begin.";
+        bool scanned = result.GetProperty("scanned").GetBoolean();
+        foreach (var row in result.GetProperty("items").EnumerateArray()) discovered.Items.Add(ScanLine(row));
+        if (discovered.Items.Count == 0) scanBody.Child = EmptyScan(scanned);
+        else if (scanBody.Child != discovered) scanBody.Child = discovered;
+        if (forgetButton != null) forgetButton.Visibility = ShowIf(scanned);
+        scanStatus.Text = scanned
+            ? $"{discovered.Items.Count:N0} shown  ·  Source describes the last scan, not whether the app has a tray icon."
+            : "No scan yet";
         var warnings = result.GetProperty("warnings").EnumerateArray().Select(w => w.ToString()).ToArray();
         if (warnings.Length != 0) Notify(string.Join("  ", warnings), InfoBarSeverity.Warning);
     }
