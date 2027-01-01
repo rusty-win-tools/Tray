@@ -57,6 +57,13 @@ Tray accepts ordinary drive-letter `.exe` paths on fixed or removable drives, no
 
 Names, paths, memberships and active context are stored in `%LOCALAPPDATA%\Rusty\Tray.WinUI\tools.json`. The same directory holds appearance and session-lock files. This is local, unencrypted data. Tray does not collect window titles, inspect other programs’ memory, transmit data, install a service, register startup tasks or add global shortcuts. Programs you choose to launch operate independently. If the library cannot be read, fix it or move it aside before retrying; Tray will not silently replace it.
 
+## App updates
+
+**App updates > Check for updates** compares this copy with the latest stable release on GitHub.
+Turn on **Check automatically** for daily checks while the app is open and an in-app notice for each new version.
+Checks are optional and off by default. They request only this app's public release address, never upload
+your files or install anything. Check preferences and results are saved locally.
+
 ## Worksets and offline guide
 
 Open **Worksets** from the sidebar or press **Ctrl+Alt+J**. Search page names,
